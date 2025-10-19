@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Drainity Monitoring System</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <!-- Chart.js -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    :root{
+      --bg:#f5f9fc;
+      --panel:#ffffff;
+      --accent:#00AEEF;
+      --muted:#6b7680;
+      --danger:#ff3b3b;
+      --card-radius:12px;
+      font-family: "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    }
+    body{
+      margin:0;
+      background: linear-gradient(180deg,#f8fbff 0%,var(--bg) 100%);
+      color:#123;
+      padding:28px;
+    }
+    .container{ max-width:1080px; margin:0 auto; }
+    header{ display:flex; justify-content:space-between; align-items:center; margin-bottom:18px; }
+    .brand{ display:flex; gap:12px; align-items:center; }
+    .logo{ width:56px; height:56px; border-radius:12px; background:var(--accent); color:white; display:flex; align-items:center; justify-content:center; font-weight:700; }
+    h1{ margin:0; font-size:20px; color:#0b2540; }
+    main{ display:grid; grid-template-columns:360px 1fr; gap:20px; }
+    .card{ background:var(--panel); border-radius:var(--card-radius); padding:18px; box-shadow:0 6px 18px rgba(18,35,50,0.06); }
+    .gauge-wrap{ display:flex; flex-direction:column; align-items:center; gap:10px; }
+    #currentValue{ font-size:26px; font-weight:700; color:#0b2540; }
+    .muted{ color:var(--muted); font-size:13px; }
+    #alertBox{ display:none; margin-top:12px; padding:10px 12px; border-radius:10px; background:rgba(255,59,59,0.12); color:var(--danger); font-weight:700; }
+    footer{ margin-top:18px; text-align:center; color:var(--muted); font-size:13px; }
+    @media (max-width:980px){ main{ grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <div class="logo">D</div>
+        <div>
+          <h1>Drainity Monitoring System</h1>
+          <div class="muted">Live rubbish level monitoring • updates every 10s</div>
+        </div>
+      </div>
+      <div>
+        <a href="https://drainity.my.canva.site/drainity-website" target="_blank" rel="noopener" style="text-decoration:none;color:var(--accent);font-weight:600;">Open Canva Site</a>
+      </div>
+    </header>
+
+    <main>
+      <!-- Gauge card -->
+      <section class="card">
+        <div class="gauge-wrap">
+          <canvas id="gaugeCanvas" width="260" height="140"></canvas>
+          <div id="currentValue">-- cm</div>
+          <div class="muted">Current rubbish level (cm) — range 1 to 1000 cm</div>
+          <div id="lastUpdate" class="muted">Last updated: --</div>
+          <div id="alertBox">⚠️ The rubbish bin is almost full (≥ 800 cm). Please collect the waste soon.</div>
+        </div>
+      </section>
+
+      <!-- Line chart card -->
+      <section class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <div>
+            <div style="font-weight:700;color:#0b2540;">Rubbish Level History</div>
+            <div class="muted">Time on X axis — most recent values</div>
+          </div>
+          <div>
+            <button id="enableNotif" style="background:var(--accent);color:white;padding:8px 12px;border-radius:8px;border:none;cursor:pointer;">Enable Notifications</button>
+          </div>
+        </div>
+        <div>
+          <canvas id="lineCanvas"></canvas>
+        </div>
+        <div class="muted" style="margin-top:10px;">Data source: ThingSpeak channel ID 3123602</div>
+      </section>
+    </main>
+
+    <footer>Built for Drainity — data updates every 10 seconds. Use the Canva site to link to this page.</footer>
+  </div>
+
+<script>
+/* Config (English variables) */
+const THINGSPEAK_READ_API_KEY = "032XKTHU85TKO99Q";
+const THINGSPEAK_CHANNEL_ID = "3123602";
+const FIELD_NUM = 1;
+const MAX_CM = 1000;
+const ALERT_THRESHOLD = 800; // cm
+const UPDATE_INTERVAL_MS = 10000; // 10 seconds
+const NOTIFICATION_COOLDOWN_MS = 5*60*1000; // 5 minutes
+
+/* Utility color mixing */
+function hexToRgb(hex){ hex = hex.replace('#',''); if(hex.length===3) hex = hex.split('').map(h=>h+h).join(''); const i = parseInt(hex,16); return {r:(i>>16)&255,g:(i>>8)&255,b:i&255}; }
+function rgbToHex(r,g,b){ return '#'+[r,g,b].map(v=>v.toString(16).padStart(2,'0')).join(''); }
+function mixColor(a,b,t){ const A=hexToRgb(a), B=hexToRgb(b); const r=Math.round(A.r+(B.r-A.r)*t); const g=Math.round(A.g+(B.g-A.g)*t); const bl=Math.round(A.b+(B.b-A.b)*t); return rgbToHex(r,g,bl); }
+
+/* Colors */
+const COLOR_GOOD = "#00AEEF"; // light blue
+const COLOR_BAD  = "#ff3b3b"; // red
+const COLOR_BG   = "#dddddd";
+
+/* Elements */
+const currentValueEl = document.getElementById('currentValue');
+const lastUpdateEl = document.getElementById('lastUpdate');
+const alertBox = document.getElementById('alertBox');
+const enableNotifBtn = document.getElementById('enableNotif');
+
+/* Chart.js gauge as semi-doughnut */
+const gaugeCtx = document.getElementById('gaugeCanvas').getContext('2d');
+const gaugeChart = new Chart(gaugeCtx, {
+  type:'doughnut',
+  data:{ labels:['level','rest'], datasets:[{ data:[0,MAX_CM], backgroundColor:[COLOR_GOOD,COLOR_BG], borderWidth:0 }]},
+  options:{
+    rotation:-Math.PI,
+    circumference:Math.PI,
+    cutout:'72%',
+    plugins:{ legend:{ display:false }, tooltip:{ enabled:false } },
+    responsive:false,
+  }
+});
+
+/* Line chart */
+const lineCtx = document.getElementById('lineCanvas').getContext('2d');
+const lineChart = new Chart(lineCtx, {
+  type:'line',
+  data:{ labels:[], datasets:[{ label:'Rubbish Level (cm)', data:[], borderColor:COLOR_GOOD, backgroundColor:'rgba(0,174,239,0.12)', fill:true, tension:0.25, pointRadius:3 }]},
+  options:{ responsive:true, scales:{ y:{ beginAtZero:true, suggestedMax:MAX_CM, title:{ display:true, text:'cm' } }, x:{ title:{ display:true, text:'Time' } } }, plugins:{ legend:{ display:false } } }
+});
+
+/* Notifications */
+let lastNotificationTime = 0;
+async function requestNotificationPermission(){
+  if(!("Notification" in window)){ alert("Browser does not support notifications."); return; }
+  if(Notification.permission === "granted"){ alert("Notifications already enabled."); return; }
+  if(Notification.permission !== "denied"){ const perm = await Notification.requestPermission(); if(perm === "granted"){ alert("Notifications enabled."); } else { alert("Notifications blocked."); } } else { alert("Notifications were denied. Enable them in browser settings."); }
+}
+enableNotifBtn.addEventListener('click', requestNotificationPermission);
+function showSystemNotification(title, body){
+  if(Notification.permission === "granted"){
+    try{ const n = new Notification(title,{ body }); setTimeout(()=>n.close(),8000); } catch(e){ console.warn("Notification error", e); }
+  }
+}
+function showInPageAlert(show){ alertBox.style.display = show ? 'block' : 'none'; }
+
+/* Apply new measurement value to UI */
+function applyValue(value){
+  if(isNaN(value)) value = 0;
+  value = Math.max(0, Math.min(MAX_CM, value));
+  // gauge
+  gaugeChart.data.datasets[0].data[0] = value;
+  gaugeChart.data.datasets[0].data[1] = Math.max(0, MAX_CM - value);
+  // color interpolation (bias so color shifts earlier)
+  const t = Math.min(1, (value / MAX_CM) * 1.3);
+  const mixed = mixColor(COLOR_GOOD, COLOR_BAD, t);
+  gaugeChart.data.datasets[0].backgroundColor[0] = mixed;
+  gaugeChart.update();
+  // numeric
+  currentValueEl.innerText = `${value} cm`;
+  // line chart history
+  const now = new Date();
+  lineChart.data.labels.push(now.toLocaleTimeString());
+  lineChart.data.datasets[0].data.push(value);
+  if(lineChart.data.labels.length > 30){ lineChart.data.labels.shift(); lineChart.data.datasets[0].data.shift(); }
+  lineChart.update();
+  // last update
+  lastUpdateEl.innerText = "Last updated: " + now.toLocaleString();
+  // alert logic
+  if(value >= ALERT_THRESHOLD){
+    showInPageAlert(true);
+    const nowTs = Date.now();
+    if(nowTs - lastNotificationTime > NOTIFICATION_COOLDOWN_MS){
+      lastNotificationTime = nowTs;
+      showSystemNotification("Drainity Alert", "⚠️ The rubbish bin is almost full (≥ 800 cm). Please collect the waste soon.");
+    }
+  } else {
+    showInPageAlert(false);
+  }
+}
+
+/* Fetch latest value from ThingSpeak */
+async function fetchLatestValue(){
+  try {
+    const url = `https://api.thingspeak.com/channels/${THINGSPEAK_CHANNEL_ID}/fields/${FIELD_NUM}.json?api_key=${THINGSPEAK_READ_API_KEY}&results=5`;
+    const res = await fetch(url, { cache: "no-store" });
+    if(!res.ok) throw new Error("HTTP " + res.status);
+    const json = await res.json();
+    if(json && json.feeds && json.feeds.length > 0){
+      // use latest feed value
+      const raw = json.feeds[json.feeds.length - 1][`field${FIELD_NUM}`];
+      const val = raw === null ? NaN : Number(raw);
+      return val;
+    }
+    return NaN;
+  } catch(e){
+    console.warn("ThingSpeak fetch error", e);
+    return NaN;
+  }
+}
+
+/* Seed with sample history so page is never empty */
+(function seedHistory(){
+  const now = new Date();
+  for(let i=5;i>0;i--){
+    const t = new Date(now.getTime() - i*10000);
+    lineChart.data.labels.push(t.toLocaleTimeString());
+    lineChart.data.datasets[0].data.push(Math.round(200 + Math.random()*500));
+  }
+  lineChart.update();
+})();
+
+/* Main loop */
+async function loopUpdate(){
+  const val = await fetchLatestValue();
+  applyValue(isNaN(val) ? 0 : Math.round(val));
+}
+loopUpdate();
+setInterval(loopUpdate, UPDATE_INTERVAL_MS);
+</script>
+</body>
+</html>
